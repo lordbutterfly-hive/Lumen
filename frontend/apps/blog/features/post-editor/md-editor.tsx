@@ -170,7 +170,12 @@ const MdEditor: FC<MdEditorProps> = ({ onChange, persistedValue = '', placeholde
 
       if (!convertHiveLinksRef.current) return false;
 
-      const clipboardText = event.clipboardData.getData('text/plain');
+      // Line breaks normalized to "\n": a Windows clipboard carries "\r\n", which
+      // CodeMirror stores as ONE character, so the cursor below (from + text
+      // length) landed past the end of the doc. The dispatch then threw
+      // "Selection points outside of document" after preventDefault, and a
+      // multi-line paste with a Hive link inserted nothing.
+      const clipboardText = event.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n');
       if (!clipboardText) return false;
 
       const { from, to } = view.state.selection.main;
