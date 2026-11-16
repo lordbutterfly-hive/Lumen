@@ -9,6 +9,9 @@ import { isLumenPermlink } from '@/blog/lib/lite/render/lite-post-id';
 import { attachLiteIdentities } from '@/blog/lib/lite/render/attach-lite';
 import { getObserverFromCookies } from '@/blog/lib/auth-utils';
 import { isValidUserParam } from '@/blog/utils/validate-links';
+import { shareCardSourceImage } from '@/blog/lib/share-card-image';
+import { proxifyImageSrc } from '@ui/lib/proxify-images';
+import imageUserBlocklist from '@ui/config/lists/image-user-blocklist';
 import { getLogger } from '@ui/lib/logging';
 import { renderTimer } from '@ui/lib/render-timing';
 
@@ -231,8 +234,17 @@ export async function generateMetadata({
       return `/api/og?${params.toString()}`;
     })();
 
-    const image =
-      post?.json_metadata?.image?.[0] || post?.json_metadata?.images?.[0] || generatedCard;
+    // ★ THE BODY'S FIRST PICTURE BEFORE THE GENERATED CARD (2026-11-16). Only
+    // `json_metadata.image` was read here, so a post with pictures but no `image`
+    // field (most posts written on Lumen) shared as a text card while PeakD showed its
+    // picture. See lib/share-card-image.ts. The picture goes out through the Hive image
+    // proxy at 1200x630, the same URL PeakD's share card resolves to, so unfurlers get
+    // one bounded size instead of a multi-MB original from any host.
+    const sourceImage = shareCardSourceImage(
+      post,
+      !imageUserBlocklist.includes(String(post?.author ?? author))
+    );
+    const image = sourceImage ? proxifyImageSrc(sourceImage, 1200, 630, 'match') || generatedCard : generatedCard;
 
     // ★ ONE ADDRESS PER POST (2026-09-09). A post is reachable at the category
     // form and at the short `/@author/permlink` form, which redirects to it,
