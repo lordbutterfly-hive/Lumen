@@ -1835,6 +1835,14 @@ def _build_post(
 #: process the way they did before this fix existed at all.
 _DEFAULT_POOL_IDLE_MAX_AGE_S = 120.0
 
+#: How fast the per-query SET must fail for `_fetch_via` to treat its REUSED
+#: connection as one the server already closed while it sat idle. That error is
+#: already waiting in the socket, so it surfaces in milliseconds (prod 11-24:
+#: the whole feed request 500'd in 22-39 ms). A failure that took longer means
+#: the server spent time on it (the pooler's `query_wait_timeout`, an overloaded
+#: mirror) and is not retried.
+_DEAD_IDLE_CONN_FAIL_S = 1.0
+
 
 class _ConnPool:
     """A minimal thread-safe pool of ``psycopg`` connections to ONE DSN target.
@@ -2026,6 +2034,17 @@ class _ConnPool:
         against a shared third-party public mirror, i.e. one traffic spike away
         from exhausting somebody else's database.
         """
+        return self.borrow_with_reuse()[0]
+
+    @property
+    def max_size(self) -> int:
+        return self._max_size
+
+    def borrow_with_reuse(self) -> tuple[psycopg.Connection[Any], bool]:
+        """`borrow()`, plus whether the connection came off the idle list
+        (``True``) or was opened just now (``False``). `_fetch_via` needs the
+        difference: only a REUSED connection can have been closed by the
+        server while it sat idle here."""
         deadline = time.monotonic() + self._acquire_timeout_s
         with self._cond:
             reaped = self._reap_idle_locked()
@@ -2039,7 +2058,7 @@ class _ConnPool:
                 while self._idle:
                     conn, _idle_since = self._idle.pop()
                     if not conn.closed:
-                        return conn
+                        return conn, True
                     # Dead idle connection (e.g. server-side timeout). It no
                     # longer exists physically, so free its slot before looking
                     # at the next one.
@@ -2070,7 +2089,7 @@ class _ConnPool:
             raise
         if needs_warm_up and self._min_size > 1:
             self._warm_up()
-        return conn
+        return conn, False
 
     def _free_slot(self) -> None:
         with self._cond:
@@ -2392,59 +2411,93 @@ class HafsqlClient:
     ) -> list[tuple[Any, ...]]:
         import psycopg
 
-        conn = pool.borrow()
-        healthy = True
-        try:
-            with conn.cursor() as cur:
-                # ★★★ RE-ASSERT statement_timeout PER QUERY (2026-08-06), not
-                # once per physical connection as `_ConnPool` documents.
-                #
-                # FOUND BY RUNNING THE TRUST BATCH, and it is invisible any other
-                # way. The public HAFSQL mirror sits behind a CONNECTION POOLER,
-                # and `hafsql_public` carries a role-level
-                # `statement_timeout=45s`. A `SET` issued at connection creation
-                # is silently REVERTED once the connection goes idle — measured
-                # directly: `SET statement_timeout = 900000` reads back as
-                # `15min`, then reads back as `45s` after a 40s idle gap, and the
-                # next long query is cancelled at exactly 45s.
-                #
-                # The batch's symptom was bizarre until this was understood: its
-                # FIRST edge query survived 10m25s (it ran immediately after
-                # connect, so the SET still held) while its SECOND died at 45s
-                # (it ran after the first, i.e. after an idle gap, so the SET was
-                # gone). Same process, same configured timeout, different
-                # outcome — which reads like flakiness and is not.
-                #
-                # Re-asserting here costs one trivial round-trip per query and
-                # makes `HAFSQL_STATEMENT_TIMEOUT_MS` mean what it says against a
-                # pooled upstream. Without it the setting is decorative: a batch
-                # that needs minutes silently gets 45 seconds and no trust
-                # snapshot is ever written, so /feed FAIL_CLOSEs forever.
-                #
-                # ★ A PER-CALL `timeout_ms` OVERRIDES THE CLIENT-WIDE ONE, and
-                # must be applied HERE for the same reason the re-assert exists
-                # at all: the pooled upstream reverts whatever was set earlier,
-                # so a bound applied anywhere but immediately before the query
-                # is decorative. Connections are shared, so the override must
-                # never leak to the next borrower — it does not, because every
-                # query re-asserts its own value on the line below before it
-                # runs, and a connection is only reused through this same path.
-                effective_timeout_ms = (
-                    self._statement_timeout_ms if timeout_ms is None else timeout_ms
-                )
-                cur.execute(f"SET statement_timeout = {int(effective_timeout_ms)}")
-                cur.execute(sql, params)
-                return cur.fetchall()
-        except psycopg.OperationalError:
-            # includes QueryCanceled (statement_timeout fired) — connection
-            # may be compromised; don't return it to the pool. A plain
-            # programming/data error (bad SQL, UndefinedTable, ...) does NOT
-            # poison an autocommit session (verified live) and is re-raised
-            # with `healthy` left True, so the connection is still reused.
-            healthy = False
-            raise
-        finally:
-            pool.release(conn, healthy=healthy)
+        # ★★★ A POOLED CONNECTION THE SERVER CLOSED WHILE IT SAT IDLE (2026-11-24).
+        # The mirror's PgBouncer closes a client connection idle past its
+        # `client_idle_timeout`. The `min_size` connection is never reaped
+        # here, so after any lull the next query took it and died at once on
+        # the SET below with `ProtocolViolation: client_idle_timeout`. Measured
+        # on prod 11-21..11-24: 158 such errors, every one of them; the feed
+        # request returned 500 in ~30 ms, the frontend does not retry a failure
+        # that fast, and the 6 h viewer warmer (always the first query after a
+        # lull) backed the viewer off until their For You was 46 h old.
+        # So: when the SET fails FAST on a REUSED connection, nothing was
+        # executed yet, so drop that connection and take the next one (or a new
+        # one). A new connection that fails, a slow failure (e.g. the pooler's
+        # `query_wait_timeout`), and any failure of the query itself are never
+        # retried — a sick mirror gets no extra load from this.
+        dead_idle_retries_left = pool.max_size
+        while True:
+            conn, reused = pool.borrow_with_reuse()
+            healthy = True
+            try:
+                with conn.cursor() as cur:
+                    # ★★★ RE-ASSERT statement_timeout PER QUERY (2026-08-06), not
+                    # once per physical connection as `_ConnPool` documents.
+                    #
+                    # FOUND BY RUNNING THE TRUST BATCH, and it is invisible any other
+                    # way. The public HAFSQL mirror sits behind a CONNECTION POOLER,
+                    # and `hafsql_public` carries a role-level
+                    # `statement_timeout=45s`. A `SET` issued at connection creation
+                    # is silently REVERTED once the connection goes idle — measured
+                    # directly: `SET statement_timeout = 900000` reads back as
+                    # `15min`, then reads back as `45s` after a 40s idle gap, and the
+                    # next long query is cancelled at exactly 45s.
+                    #
+                    # The batch's symptom was bizarre until this was understood: its
+                    # FIRST edge query survived 10m25s (it ran immediately after
+                    # connect, so the SET still held) while its SECOND died at 45s
+                    # (it ran after the first, i.e. after an idle gap, so the SET was
+                    # gone). Same process, same configured timeout, different
+                    # outcome — which reads like flakiness and is not.
+                    #
+                    # Re-asserting here costs one trivial round-trip per query and
+                    # makes `HAFSQL_STATEMENT_TIMEOUT_MS` mean what it says against a
+                    # pooled upstream. Without it the setting is decorative: a batch
+                    # that needs minutes silently gets 45 seconds and no trust
+                    # snapshot is ever written, so /feed FAIL_CLOSEs forever.
+                    #
+                    # ★ A PER-CALL `timeout_ms` OVERRIDES THE CLIENT-WIDE ONE, and
+                    # must be applied HERE for the same reason the re-assert exists
+                    # at all: the pooled upstream reverts whatever was set earlier,
+                    # so a bound applied anywhere but immediately before the query
+                    # is decorative. Connections are shared, so the override must
+                    # never leak to the next borrower — it does not, because every
+                    # query re-asserts its own value on the line below before it
+                    # runs, and a connection is only reused through this same path.
+                    effective_timeout_ms = (
+                        self._statement_timeout_ms if timeout_ms is None else timeout_ms
+                    )
+                    set_started = time.monotonic()
+                    try:
+                        cur.execute(f"SET statement_timeout = {int(effective_timeout_ms)}")
+                    except psycopg.OperationalError as exc:
+                        healthy = False
+                        if (
+                            reused
+                            and dead_idle_retries_left > 0
+                            and time.monotonic() - set_started < _DEAD_IDLE_CONN_FAIL_S
+                        ):
+                            dead_idle_retries_left -= 1
+                            logger.info(
+                                "hafsql: a pooled connection was already closed by the "
+                                "server (%s: %s) — discarded it, retrying on another",
+                                type(exc).__name__,
+                                str(exc).strip()[:80],
+                            )
+                            continue
+                        raise
+                    cur.execute(sql, params)
+                    return cur.fetchall()
+            except psycopg.OperationalError:
+                # includes QueryCanceled (statement_timeout fired) — connection
+                # may be compromised; don't return it to the pool. A plain
+                # programming/data error (bad SQL, UndefinedTable, ...) does NOT
+                # poison an autocommit session (verified live) and is re-raised
+                # with `healthy` left True, so the connection is still reused.
+                healthy = False
+                raise
+            finally:
+                pool.release(conn, healthy=healthy)
 
     def _votes_for_posts(
         self, authors: list[str], permlinks: list[str], *, timeout_ms: int | None = None

@@ -1369,9 +1369,12 @@ def test_fetch_via_does_not_retry_a_statement_error() -> None:
             return _Cursor()
 
     class _StubPool:
-        def borrow(self) -> _Conn:
+        max_size = 5
+
+        def borrow_with_reuse(self) -> tuple[_Conn, bool]:
             borrow_calls["n"] += 1
-            return _Conn()
+            # Reused: even a REUSED connection's query error is never retried.
+            return _Conn(), True
 
         def release(self, conn: _Conn, *, healthy: bool) -> None:
             pass
@@ -1380,6 +1383,191 @@ def test_fetch_via_does_not_retry_a_statement_error() -> None:
     with pytest.raises(psycopg.errors.UndefinedTable):
         client._fetch_via(_StubPool(), "SELECT 1", {})  # type: ignore[arg-type]
     assert borrow_calls["n"] == 1
+
+
+# ---------------------------------------------------------------------------
+# A pooled connection the server closed while it sat idle (2026-11-24).
+# Prod: the mirror's PgBouncer closes idle clients (`client_idle_timeout`); the
+# never-reaped `min_size` connection then failed the next query's SET at once.
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedCursor:
+    def __init__(self, conn: _ScriptedConn) -> None:
+        self._conn = conn
+
+    def __enter__(self) -> _ScriptedCursor:
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def execute(self, sql: str, params: dict[str, Any] | None = None) -> None:
+        self._conn.executed.append(sql)
+        if sql.startswith("SET statement_timeout") and self._conn.set_error is not None:
+            time.sleep(self._conn.set_delay_s)
+            raise self._conn.set_error
+        if not sql.startswith("SET statement_timeout") and self._conn.query_error is not None:
+            raise self._conn.query_error
+
+    def fetchall(self) -> list[Any]:
+        return [("row",)]
+
+
+class _ScriptedConn:
+    def __init__(
+        self,
+        *,
+        set_error: Exception | None = None,
+        set_delay_s: float = 0.0,
+        query_error: Exception | None = None,
+    ) -> None:
+        self.closed = False
+        self.set_error = set_error
+        self.set_delay_s = set_delay_s
+        self.query_error = query_error
+        self.executed: list[str] = []
+
+    def cursor(self) -> _ScriptedCursor:
+        return _ScriptedCursor(self)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _ScriptedPool:
+    """Hands out `(conn, reused)` pairs in order, records every release."""
+
+    max_size = 5
+
+    def __init__(self, handouts: list[tuple[_ScriptedConn, bool]]) -> None:
+        self._handouts = list(handouts)
+        self.borrows = 0
+        self.released: list[tuple[_ScriptedConn, bool]] = []
+
+    def borrow_with_reuse(self) -> tuple[_ScriptedConn, bool]:
+        self.borrows += 1
+        return self._handouts.pop(0)
+
+    def release(self, conn: _ScriptedConn, *, healthy: bool) -> None:
+        self.released.append((conn, healthy))
+
+
+def _idle_closed_error() -> Exception:
+    import psycopg
+
+    return psycopg.errors.ProtocolViolation("client_idle_timeout")
+
+
+def test_fetch_via_replaces_a_reused_connection_the_server_closed_while_idle() -> None:
+    """The prod failure, byte for byte: the reused connection's SET raises
+    `ProtocolViolation: client_idle_timeout` at once. The fetch must drop that
+    connection (released unhealthy, so the pool closes it) and answer from the
+    next one, instead of failing the feed request."""
+    dead = _ScriptedConn(set_error=_idle_closed_error())
+    fresh = _ScriptedConn()
+    pool = _ScriptedPool([(dead, True), (fresh, False)])
+    client = hafsql.HafsqlClient(HafsqlConfig())
+
+    rows = client._fetch_via(pool, "SELECT 1", {})  # type: ignore[arg-type]
+
+    assert rows == [("row",)]
+    assert pool.borrows == 2
+    assert pool.released == [(dead, False), (fresh, True)]
+    assert dead.executed == [f"SET statement_timeout = {client._statement_timeout_ms}"]
+    assert fresh.executed[-1] == "SELECT 1"
+
+
+def test_fetch_via_drains_several_dead_idle_connections() -> None:
+    """Every idle connection can have died in the same lull."""
+    deads = [_ScriptedConn(set_error=_idle_closed_error()) for _ in range(3)]
+    fresh = _ScriptedConn()
+    pool = _ScriptedPool([(d, True) for d in deads] + [(fresh, False)])
+    client = hafsql.HafsqlClient(HafsqlConfig())
+
+    assert client._fetch_via(pool, "SELECT 1", {}) == [("row",)]  # type: ignore[arg-type]
+    assert pool.borrows == 4
+    assert [healthy for _conn, healthy in pool.released] == [False, False, False, True]
+
+
+def test_fetch_via_retries_dead_idle_connections_at_most_max_size_times() -> None:
+    """A hard bound, whatever the pool hands out."""
+    pool = _ScriptedPool(
+        [(_ScriptedConn(set_error=_idle_closed_error()), True) for _ in range(10)]
+    )
+    client = hafsql.HafsqlClient(HafsqlConfig())
+
+    import psycopg
+
+    with pytest.raises(psycopg.errors.ProtocolViolation):
+        client._fetch_via(pool, "SELECT 1", {})  # type: ignore[arg-type]
+    assert pool.borrows == _ScriptedPool.max_size + 1
+
+
+def test_fetch_via_does_not_retry_a_new_connection_whose_set_fails() -> None:
+    """A connection opened just now cannot have idled out: the mirror itself is
+    failing, and a retry would only add load to it."""
+    import psycopg
+
+    new = _ScriptedConn(set_error=_idle_closed_error())
+    pool = _ScriptedPool([(new, False), (_ScriptedConn(), False)])
+    client = hafsql.HafsqlClient(HafsqlConfig())
+
+    with pytest.raises(psycopg.errors.ProtocolViolation):
+        client._fetch_via(pool, "SELECT 1", {})  # type: ignore[arg-type]
+    assert pool.borrows == 1
+    assert pool.released == [(new, False)]
+
+
+def test_fetch_via_does_not_retry_a_slow_set_failure() -> None:
+    """A SET that failed slowly was not a dead socket (e.g. the pooler's
+    `query_wait_timeout` after a long wait for a server): no second wait."""
+    import psycopg
+
+    slow = _ScriptedConn(
+        set_error=psycopg.errors.ProtocolViolation("query_wait_timeout"),
+        set_delay_s=hafsql._DEAD_IDLE_CONN_FAIL_S + 0.05,
+    )
+    pool = _ScriptedPool([(slow, True), (_ScriptedConn(), False)])
+    client = hafsql.HafsqlClient(HafsqlConfig())
+
+    with pytest.raises(psycopg.errors.ProtocolViolation):
+        client._fetch_via(pool, "SELECT 1", {})  # type: ignore[arg-type]
+    assert pool.borrows == 1
+
+
+def test_fetch_via_does_not_retry_when_the_query_itself_fails() -> None:
+    """Only the side-effect-free SET is ever retried. A query that failed (a
+    statement timeout, a dropped connection mid-query) already cost the
+    mirror its work; running it again would double that."""
+    import psycopg
+
+    conn = _ScriptedConn(query_error=psycopg.errors.QueryCanceled("statement timeout"))
+    pool = _ScriptedPool([(conn, True), (_ScriptedConn(), False)])
+    client = hafsql.HafsqlClient(HafsqlConfig())
+
+    with pytest.raises(psycopg.errors.QueryCanceled):
+        client._fetch_via(pool, "SELECT 1", {})  # type: ignore[arg-type]
+    assert pool.borrows == 1
+    assert pool.released == [(conn, False)]
+
+
+def test_pool_borrow_with_reuse_reports_where_the_connection_came_from() -> None:
+    created: list[_FakeConn] = []
+
+    def connect() -> _FakeConn:
+        conn = _FakeConn()
+        created.append(conn)
+        return conn
+
+    pool = _pool(connect)
+    first, first_reused = pool.borrow_with_reuse()
+    assert first_reused is False
+    pool.release(first, healthy=True)
+    again, again_reused = pool.borrow_with_reuse()
+    assert again is first and again_reused is True
+    assert pool.borrow() is not first  # plain borrow() still works: a 2nd, new one
+    assert len(created) == 2
 
 
 def test_pool_retries_connection_failures_up_to_max_retries() -> None:

@@ -546,7 +546,7 @@ class _SingleFlight(Generic[T]):
     actually saw this" unanswerable from a traceback alone.
 
     ★★★ THE WAIT IS BOUNDED (2026-09-06 review fix; `wait_timeout_s`,
-    default 20s / `RECSYS_SINGLE_FLIGHT_WAIT_S`). Measured live: a mirror
+    `ServiceConfig` default 30s / `RECSYS_SINGLE_FLIGHT_WAIT_S`). Measured live: a mirror
     pooler stall can hold the LEADER for 81s (the build map's own worst
     case) — an unbounded `event.wait()` used to make every WAITER join that
     same 81s stall instead of the 10-24s `/feed` was measured at without
@@ -864,10 +864,14 @@ class ServiceConfig:
     #: ★ REVIEW FIX (2026-09-06). How long a single-flight WAITER blocks on
     #: the leader before giving up — see `_SingleFlight`'s own docstring for
     #: why an unbounded wait let a waiter join an 81s mirror-pooler stall.
-    #: 20s: comfortably above the 5-29s cold-build range the build map
-    #: measured, short of making a waiter outlast the frontend's own 15s
-    #: per-attempt patience by much.
-    single_flight_wait_s: float = 20.0
+    #: 30s (was 20s until 2026-11-24): must stay ABOVE the frontend's
+    #: per-attempt timeout (`RECSYS_FEED_TIMEOUT_MS`, 25000 on prod). The
+    #: frontend retries an aborted attempt but not a 503, so a waiter that
+    #: refuses first ends the whole retry chain while the leader is still
+    #: building. Prod builds now take 25-50s; at 20s every build past ~45s
+    #: produced nothing. Above the timeout, attempts 2 and 3 both ride the
+    #: one build (~76s in all) and a waiter still never starts its own.
+    single_flight_wait_s: float = 30.0
 
     def __post_init__(self) -> None:
         # ★ B10. Validate at CONSTRUCTION, so a bad value cannot reach a request.
@@ -1470,7 +1474,7 @@ def build_feed(
             return state.feed_single_flight.run((account, serve_limit), _build_result)
         except _SingleFlightTimeout as exc:
             # ★ REVIEW FIX (2026-09-06). A WAITER whose leader has not
-            # finished within `single_flight_wait_s` (default 20s) refuses
+            # finished within `single_flight_wait_s` (default 30s) refuses
             # fast rather than either (a) hanging further on a leader that
             # may be stuck on an 81s mirror-pooler stall, or (b) starting its
             # own independent build and doubling load on a mirror that is

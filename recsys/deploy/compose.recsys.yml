@@ -192,7 +192,8 @@ services:
       RECSYS_SINGLE_FLIGHT:
       # ★ REVIEW FIX (2026-09-06): how long a single-flight WAITER blocks on
       # the leader before giving up and refusing (503) rather than joining a
-      # possibly-stalled mirror query indefinitely. Default 20s.
+      # possibly-stalled mirror query indefinitely. Default 30s; keep it above
+      # the frontend's RECSYS_FEED_TIMEOUT_MS or its 503 ends the retry chain.
       RECSYS_SINGLE_FLIGHT_WAIT_S:
       # ★ REVIEW FIX (2026-09-06) — PRE-EXISTING GAP, found by extending this
       # test's scan past app.py into io/hafsql.py: A4's own local-DB pool
