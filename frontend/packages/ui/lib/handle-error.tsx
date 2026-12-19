@@ -49,6 +49,18 @@ function isUserCancelled(error: unknown): boolean {
   return USER_CANCELLED_PATTERNS.some(p => msg.toLowerCase().includes(p.toLowerCase()));
 }
 
+/**
+ * ★ CLOSING KEYCHAIN'S WINDOW IS NOT AN ERROR (2026-12-19). It showed a red "Keychain error:
+ * Request was canceled by the user.": the patterns above spell it "cancelled", and Keychain
+ * words it in the reader's own language anyway. Its reply, kept as the error's `cause`,
+ * carries the same code in every language. Keychain also sends that code when the account or
+ * key is not in the extension, after showing the reason in its own window.
+ */
+function isKeychainCancel(error: unknown): boolean {
+  const reply = error instanceof Error ? (error as { cause?: unknown }).cause : undefined;
+  return !!reply && typeof reply === 'object' && (reply as { error?: unknown }).error === 'user_cancel';
+}
+
 function isAuthStorageDesync(error: unknown): boolean {
   if (error && typeof error === 'object' && 'name' in error && error.name === 'AuthStorageMissingError') {
     return true;
@@ -97,7 +109,8 @@ function performDesyncLogout(): void {
 
 export function handleError<T>(error: unknown, ctx?: { method: string; params: T }, toastOptions?: Toast) {
   // User-cancelled operations (dismissed password dialog) — silently ignore
-  if (isUserCancelled(error)) {
+  // A caller that wrote its own text for the failure (image upload) still shows it.
+  if (isUserCancelled(error) || (isKeychainCancel(error) && !toastOptions?.description)) {
     logger.info('User cancelled operation in %s — no toast', ctx?.method);
     return;
   }

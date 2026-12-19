@@ -7,6 +7,7 @@ import { siteConfig } from '@hive/ui/config/site';
 import { getChain } from '@transaction/lib/chain';
 import { assertDigestMatches } from '@smart-signer/lib/signer/assert-digest';
 import { verifyAuthorityOrThrow } from '@smart-signer/lib/signer/verify-authority';
+import { KEYCHAIN_NO_SIGNATURE, readableKeychainFailure } from '@smart-signer/lib/signer/keychain-failure';
 const logger = getLogger('app');
 
 // See https://github.com/hive-keychain/hive-keychain-extension/blob/master/documentation/README.md#requestsignbuffer
@@ -138,7 +139,7 @@ async function signViaKeychainOnNode(
   }
   const signatures = response?.result?.signatures ?? [];
   if (signatures.length === 0) {
-    throw new Error('Hive Keychain returned no signature.');
+    throw new Error(KEYCHAIN_NO_SIGNATURE);
   }
   // The provider path mutates the transaction in place; match it so the
   // verify_authority call below and the caller both see the signature.
@@ -223,7 +224,11 @@ export class SignerKeychain extends Signer {
         await signViaKeychainOnNode(this.username, authTx, role, rpcEndpoint, rpcChainId);
       } else {
         const provider: IOnlineSignatureProvider = KeychainProvider.for(this.username, role);
-        await provider.signTransaction(authTx);
+        try {
+          await provider.signTransaction(authTx);
+        } catch (error) {
+          throw readableKeychainFailure(error);
+        }
       }
 
       /**
