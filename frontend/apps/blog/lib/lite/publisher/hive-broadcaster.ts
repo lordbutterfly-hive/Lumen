@@ -99,7 +99,10 @@ async function initSigner(): Promise<Signer> {
   const chain = await createHiveChain({ apiEndpoint: siteConfig.endpoint, chainId: siteConfig.chainId });
 
   // inMemory: the WIF is never persisted to the beekeeper storage root.
-  const beekeeper = await createBeekeeper({ inMemory: true });
+  // unlockTimeout 0 = never lock. By default beekeeper locks a wallet after 15 idle
+  // minutes and it stays locked, and this one is opened once per process: after a quiet
+  // spell every signature failed with "Wallet locked due to timeout" until a restart.
+  const beekeeper = await createBeekeeper({ inMemory: true, unlockTimeout: 0 });
   const session = beekeeper.createSession('lumen-publisher');
   const { wallet } = await session.createWallet('lumen-publisher', undefined, true);
   const publicKey = await wallet.importKey(wif);
