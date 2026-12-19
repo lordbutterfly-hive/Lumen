@@ -291,7 +291,7 @@ const VotesComponent = ({
     queryFn: () =>
       isLite
         ? fetchLiteEngagement(post.author, post.permlink)
-        : fetchListVotesByCommentVoter(post.author, post.permlink, voter),
+        : fetchListVotesByCommentVoter(post.author, post.permlink, voter, post.created),
     enabled: isLite ? !!voter : !!checkVote || !!clickedVoteButton || mayHaveVoted,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,

@@ -1562,7 +1562,7 @@ const PostContent = () => {
     queryFn: () =>
       isLiteVoter
         ? fetchLiteEngagement(votePost?.author ?? '', votePost?.permlink ?? '')
-        : fetchListVotesByCommentVoter(votePost?.author ?? '', votePost?.permlink ?? '', voteVoter),
+        : fetchListVotesByCommentVoter(votePost?.author ?? '', votePost?.permlink ?? '', voteVoter, votePost?.created),
     enabled: !!votePost && (isLiteVoter ? !!voteVoter : !!chainDownvoteRow),
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,

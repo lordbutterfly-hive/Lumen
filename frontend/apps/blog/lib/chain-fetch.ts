@@ -16,6 +16,7 @@ import type {
 } from '@hive/common-hiveio-packages/wax';
 import type { GetDynamicGlobalPropertiesResponse, NaiAsset } from '@hiveio/wax';
 import Big from 'big.js';
+import { createdToSeconds } from '@/blog/lib/votes/my-votes-from-history';
 
 /**
  * ★★★ SHARED GATEWAY FOR EVERY BROWSER CHAIN READ THAT WAS MOVED SERVER-SIDE
@@ -339,13 +340,20 @@ export function fetchFollowList(observer: string, type: FollowListType): Promise
  * post-broadcast confirmation poll (`use-vote-mutation.ts`). See
  * `apps/blog/app/api/comment-vote/route.ts`. Always `limit: 1` server-side —
  * both callers only ever check one voter against one post, never paginate.
+ *
+ * `created` (the post's own `created`, as the chain prints it) is optional and
+ * only ever SAVES work: with it the server can answer "no vote" from the reader's
+ * vote history instead of asking the node about this one post. Without it the
+ * answer is the same, just looked up per post (2026-10-09, see
+ * `app/api/comment-vote/bulk/route.ts`).
  */
 export function fetchListVotesByCommentVoter(
   author: string,
   permlink: string,
-  voter: string
+  voter: string,
+  created?: string
 ): Promise<{ votes: IVoteListItem[] }> {
-  return queueCommentVote(author, permlink, voter);
+  return queueCommentVote(author, permlink, voter, created);
 }
 
 /**
@@ -376,6 +384,7 @@ export function fetchListVotesByCommentVoter(
 interface PendingCommentVote {
   author: string;
   permlink: string;
+  created?: string;
   resolve: (value: { votes: IVoteListItem[] }) => void;
   reject: (reason: unknown) => void;
 }
@@ -387,11 +396,12 @@ let commentVoteFlushScheduled = false;
 function queueCommentVote(
   author: string,
   permlink: string,
-  voter: string
+  voter: string,
+  created?: string
 ): Promise<{ votes: IVoteListItem[] }> {
   return new Promise((resolve, reject) => {
     const queue = pendingCommentVotes.get(voter) ?? [];
-    queue.push({ author, permlink, resolve, reject });
+    queue.push({ author, permlink, created, resolve, reject });
     pendingCommentVotes.set(voter, queue);
 
     if (commentVoteFlushScheduled) return;
@@ -412,7 +422,13 @@ function queueCommentVote(
 async function flushCommentVotes(voter: string, waiting: PendingCommentVote[]): Promise<void> {
   const params = new URLSearchParams({
     voter,
-    targets: JSON.stringify(waiting.map((w) => [w.author, w.permlink]))
+    // Seconds, not the ISO string: this rides in a query string of up to 100 pairs.
+    targets: JSON.stringify(
+      waiting.map((w) => {
+        const created = createdToSeconds(w.created);
+        return created === null ? [w.author, w.permlink] : [w.author, w.permlink, created];
+      })
+    )
   });
   try {
     const body = await fetchJson<{ votes: Record<string, IVoteListItem | null> }>(

@@ -623,7 +623,7 @@ const MediumPostCard = memo(function MediumPostCard({ post, mark, price, luminos
     queryFn: () =>
       isLite
         ? fetchLiteEngagement(post.author, post.permlink)
-        : fetchListVotesByCommentVoter(post.author, post.permlink, voter),
+        : fetchListVotesByCommentVoter(post.author, post.permlink, voter, post.created),
     enabled: isLite ? !!voter : !!checkVote || downvoteActed,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,

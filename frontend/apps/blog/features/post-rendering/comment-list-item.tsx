@@ -404,7 +404,7 @@ const CommentListItem = memo(function CommentListItem({
     queryFn: () =>
       isLiteVoter
         ? fetchLiteEngagement(comment.author, comment.permlink)
-        : fetchListVotesByCommentVoter(comment.author, comment.permlink, voter),
+        : fetchListVotesByCommentVoter(comment.author, comment.permlink, voter, comment.created),
     enabled: isLiteVoter ? !!voter : !!checkCommentVote || downvoteMenuActivated,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
